@@ -145,13 +145,22 @@ class TestSparseTokenRouter:
         q = torch.randn(batch_size, num_heads, seq_len, head_dim)
         k = torch.randn(batch_size, num_heads, seq_len, head_dim)
 
-        _, top_k_indices = router(q, k)
+        top_k_scores, top_k_indices = router(q, k)
 
         # For each query position, check that all selected indices are <= query position
+        # Only check indices with non-inf scores (valid selections)
         for query_pos in range(seq_len):
-            selected = top_k_indices[0, 0, query_pos]
-            assert (selected <= query_pos).all(), \
-                f"Query at pos {query_pos} attended to future tokens: {selected}"
+            scores = top_k_scores[0, 0, query_pos]
+            indices = top_k_indices[0, 0, query_pos]
+
+            # Filter out -inf scores (masked positions)
+            valid_mask = ~torch.isinf(scores)
+            valid_indices = indices[valid_mask]
+
+            # Check that all valid selections are causal
+            assert len(valid_indices) > 0, f"No valid indices at position {query_pos}"
+            assert (valid_indices <= query_pos).all(), \
+                f"Query at pos {query_pos} attended to future tokens: {valid_indices}"
 
 
 class TestMSACausalSelfAttention:
