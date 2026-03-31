@@ -53,41 +53,99 @@ def clean_text(text: str) -> str:
     return text
 
 
-def extract_context_from_evidence(entity_pages: List[Dict], max_tokens: int = 500) -> str:
-    """Extract context from Wikipedia evidence pages."""
+def extract_context_from_evidence(entity_pages, max_tokens: int = 500) -> str:
+    """
+    Extract context from Wikipedia evidence pages.
+
+    Args:
+        entity_pages: Can be either:
+            - Dict with keys ['title', 'wiki_context', ...] containing lists (TriviaQA format)
+            - List of dicts (legacy format)
+        max_tokens: Maximum tokens to include
+
+    Returns:
+        Concatenated context string
+    """
     if not entity_pages:
         return ""
 
     contexts = []
     total_tokens = 0
 
-    for page in entity_pages:
-        # Extract title and text
-        title = page.get('title', '')
-        wiki_text = page.get('wiki_context', '')
+    # Handle TriviaQA columnar format: Dict[List]
+    if isinstance(entity_pages, dict):
+        titles = entity_pages.get('title', [])
+        wiki_texts = entity_pages.get('wiki_context', [])
 
-        if not wiki_text:
-            continue
+        # Ensure both are lists
+        if isinstance(titles, str):
+            titles = [titles]
+        if isinstance(wiki_texts, str):
+            wiki_texts = [wiki_texts]
 
-        # Clean text
-        wiki_text = clean_text(wiki_text)
+        # Zip together
+        for title, wiki_text in zip(titles, wiki_texts):
+            if not wiki_text or not isinstance(wiki_text, str):
+                continue
 
-        # Count tokens
-        page_text = f"# {title}\n\n{wiki_text}"
-        page_tokens = count_tokens(page_text)
+            # Clean text
+            wiki_text = clean_text(wiki_text)
 
-        if total_tokens + page_tokens > max_tokens:
-            # Truncate to fit
-            remaining = max_tokens - total_tokens
-            if remaining > 50:  # Only add if reasonable amount left
-                encoding = tiktoken.get_encoding("cl100k_base")
-                tokens = encoding.encode(page_text)[:remaining]
-                page_text = encoding.decode(tokens)
-                contexts.append(page_text)
-            break
+            # Count tokens
+            page_text = f"# {title}\n\n{wiki_text}"
+            page_tokens = count_tokens(page_text)
 
-        contexts.append(page_text)
-        total_tokens += page_tokens
+            if total_tokens + page_tokens > max_tokens:
+                # Truncate to fit
+                remaining = max_tokens - total_tokens
+                if remaining > 50:  # Only add if reasonable amount left
+                    try:
+                        encoding = tiktoken.get_encoding("cl100k_base")
+                        tokens = encoding.encode(page_text)[:remaining]
+                        page_text = encoding.decode(tokens)
+                        contexts.append(page_text)
+                    except Exception:
+                        pass
+                break
+
+            contexts.append(page_text)
+            total_tokens += page_tokens
+
+    # Handle legacy List[Dict] format
+    elif isinstance(entity_pages, list):
+        for page in entity_pages:
+            if not isinstance(page, dict):
+                continue
+
+            # Extract title and text
+            title = page.get('title', '')
+            wiki_text = page.get('wiki_context', '')
+
+            if not wiki_text:
+                continue
+
+            # Clean text
+            wiki_text = clean_text(wiki_text)
+
+            # Count tokens
+            page_text = f"# {title}\n\n{wiki_text}"
+            page_tokens = count_tokens(page_text)
+
+            if total_tokens + page_tokens > max_tokens:
+                # Truncate to fit
+                remaining = max_tokens - total_tokens
+                if remaining > 50:
+                    try:
+                        encoding = tiktoken.get_encoding("cl100k_base")
+                        tokens = encoding.encode(page_text)[:remaining]
+                        page_text = encoding.decode(tokens)
+                        contexts.append(page_text)
+                    except Exception:
+                        pass
+                break
+
+            contexts.append(page_text)
+            total_tokens += page_tokens
 
     return "\n\n".join(contexts)
 
