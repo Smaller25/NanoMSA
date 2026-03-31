@@ -218,7 +218,7 @@ class SparseTokenRouter(nn.Module):
         """
         k = k or self.k_sparse
 
-        # Apply causal mask (can only attend to past tokens)
+        # Apply causal mask (can only attend to past + current tokens)
         seq_len = routing_scores.shape[-1]
         causal_mask = torch.triu(
             torch.ones(seq_len, seq_len, device=routing_scores.device),
@@ -227,10 +227,14 @@ class SparseTokenRouter(nn.Module):
 
         routing_scores = routing_scores.masked_fill(causal_mask, float('-inf'))
 
+        # Adaptive K: each position can attend to at most (position + 1) tokens
+        # For efficiency, we still use fixed K but mask is applied
+        actual_k = min(k, seq_len)
+
         # Select Top-K
         top_k_values, top_k_indices = torch.topk(
             routing_scores,
-            k=min(k, seq_len),
+            k=actual_k,
             dim=-1,
             largest=True
         )
