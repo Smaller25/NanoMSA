@@ -32,6 +32,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from configs.msa_config import get_nanomsa_config, MSAConfig
+from model.nanomsa_model import NanoMSA, NanoMSAConfig
 
 
 class QADataset(Dataset):
@@ -323,7 +324,32 @@ def main():
 
     # Create model
     print(f"\nInitializing model...")
-    model = SimpleMSAModel(config).to(device)
+
+    # Convert config to NanoMSAConfig
+    if args.test_mode:
+        nano_config = NanoMSAConfig(
+            sequence_len=config.block_size,
+            vocab_size=config.vocab_size,
+            n_layer=config.n_layer,
+            n_head=config.n_head,
+            n_kv_head=config.n_head,
+            n_embd=config.n_embd,
+            msa_enabled=config.msa_enabled,
+            msa_k_sparse=config.msa_k_sparse,
+        )
+    else:
+        nano_config = NanoMSAConfig(
+            sequence_len=config.block_size,
+            vocab_size=config.vocab_size,
+            n_layer=config.n_layer,
+            n_head=config.n_head,
+            n_kv_head=config.n_head,
+            n_embd=config.n_embd,
+            msa_enabled=config.msa_enabled,
+            msa_k_sparse=config.msa_k_sparse,
+        )
+
+    model = NanoMSA(nano_config).to(device)
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"  Total parameters: {total_params:,}")

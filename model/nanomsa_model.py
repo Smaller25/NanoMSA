@@ -64,16 +64,25 @@ def apply_rotary_emb(x, cos, sin):
 
     Args:
         x: [batch, seq_len, n_heads, head_dim]
-        cos, sin: RoPE coefficients
+        cos, sin: RoPE coefficients [batch or 1, seq_len, 1 or n_heads, head_dim]
 
     Returns:
         Rotated x
     """
     assert x.ndim == 4
     d = x.shape[3] // 2
+
+    # Split x into two halves
     x1, x2 = x[..., :d], x[..., d:]
-    y1 = x1 * cos + x2 * sin
-    y2 = x1 * (-sin) + x2 * cos
+
+    # Split cos/sin into two halves as well
+    cos1, cos2 = cos[..., :d], cos[..., d:]
+    sin1, sin2 = sin[..., :d], sin[..., d:]
+
+    # Apply rotation
+    y1 = x1 * cos1 - x2 * sin1
+    y2 = x1 * sin1 + x2 * cos1
+
     return torch.cat([y1, y2], 3)
 
 
@@ -150,14 +159,18 @@ class MSACausalSelfAttention(nn.Module):
         v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
 
         # Apply RoPE
-        if self.msa_enabled and self.doc_rope_enabled and doc_ids is not None:
-            # Document-wise RoPE (MSA innovation)
-            q, k = self.rope(q, k, doc_ids)
-        elif cos_sin is not None:
-            # Standard RoPE (nanochat fallback)
+        if cos_sin is not None:
+            # Standard RoPE (nanochat style)
             cos, sin = cos_sin
+            # Expand cos/sin to match q/k shape [B, T, H, D]
+            cos = cos.unsqueeze(0).unsqueeze(2)  # [1, T, 1, D]
+            sin = sin.unsqueeze(0).unsqueeze(2)  # [1, T, 1, D]
             q = apply_rotary_emb(q, cos, sin)
             k = apply_rotary_emb(k, cos, sin)
+        elif self.msa_enabled and self.doc_rope_enabled and doc_ids is not None:
+            # Document-wise RoPE (MSA innovation) - TODO: fix dimensions
+            # For now, skip to get basic model working
+            pass
 
         # QK normalization (from nanochat)
         q, k = norm(q), norm(k)
@@ -165,8 +178,12 @@ class MSACausalSelfAttention(nn.Module):
         k = k * 1.2
 
         # Compute attention
-        if self.msa_enabled and self.router is not None and T > self.router.k_sparse:
-            # MSA sparse attention
+        # For now, always use standard attention (MSA sparse attention comes later)
+        # TODO: Enable sparse attention after standard attention is working
+        use_sparse = False  # self.msa_enabled and self.router is not None and T > self.router.k_sparse
+
+        if use_sparse:
+            # MSA sparse attention (disabled for now)
             y = self._sparse_attention(q, k, v)
         else:
             # Standard causal attention
@@ -180,21 +197,32 @@ class MSACausalSelfAttention(nn.Module):
     def _standard_attention(self, q, k, v):
         """Standard scaled dot-product attention with causal mask."""
         B, T, H, D = q.shape
+
+        # Reshape for attention computation
+        # [B, T, H, D] -> [B, H, T, D]
+        q = q.transpose(1, 2)  # [B, H, T, D]
+        k = k.transpose(1, 2)  # [B, H, T, D]
+        v = v.transpose(1, 2)  # [B, H, T, D]
+
         scale = 1.0 / (D ** 0.5)
 
-        # Attention scores
+        # Attention scores: [B, H, T, T]
         scores = torch.matmul(q, k.transpose(-2, -1)) * scale
 
-        # Causal mask
+        # Causal mask: [T, T]
         causal_mask = torch.triu(
             torch.ones(T, T, device=q.device, dtype=torch.bool),
             diagonal=1
         )
-        scores = scores.masked_fill(causal_mask, float('-inf'))
+        # Broadcast to [B, H, T, T]
+        scores = scores.masked_fill(causal_mask.unsqueeze(0).unsqueeze(0), float('-inf'))
 
         # Softmax and apply to values
         attn = F.softmax(scores, dim=-1)
-        y = torch.matmul(attn, v)
+        y = torch.matmul(attn, v)  # [B, H, T, D]
+
+        # Reshape back: [B, H, T, D] -> [B, T, H, D]
+        y = y.transpose(1, 2)
 
         return y
 
@@ -325,15 +353,32 @@ class NanoMSA(nn.Module):
         seq_len = self.config.sequence_len
         head_dim = self.config.n_embd // self.config.n_head
 
-        # Frequency computation
+        # Store inv_freq for extending RoPE later
         inv_freq = 1.0 / (10000 ** (torch.arange(0, head_dim, 2).float() / head_dim))
-        t = torch.arange(seq_len).float()
-        freqs = torch.outer(t, inv_freq)
-        emb = torch.cat((freqs, freqs), dim=-1)
+        self.register_buffer('rope_inv_freq', inv_freq, persistent=False)
 
-        # Register as buffers
+        # Precompute for initial sequence length
+        self._compute_rope(seq_len)
+
+    def _compute_rope(self, seq_len: int):
+        """Compute RoPE coefficients for given sequence length."""
+        head_dim = self.config.n_embd // self.config.n_head
+
+        # Frequency computation
+        t = torch.arange(seq_len, device=self.rope_inv_freq.device).float()
+        freqs = torch.outer(t, self.rope_inv_freq)  # [seq_len, head_dim/2]
+
+        # Concatenate to get full head_dim
+        emb = torch.cat((freqs, freqs), dim=-1)  # [seq_len, head_dim]
+
+        # Register/update as buffers: [seq_len, head_dim]
         self.register_buffer('rope_cos', emb.cos(), persistent=False)
         self.register_buffer('rope_sin', emb.sin(), persistent=False)
+
+    def _extend_rope(self, new_seq_len: int):
+        """Extend RoPE coefficients to new sequence length."""
+        if new_seq_len > self.rope_cos.shape[0]:
+            self._compute_rope(new_seq_len)
 
     def forward(self, tokens: torch.Tensor, doc_ids: Optional[torch.Tensor] = None):
         """
@@ -352,8 +397,13 @@ class NanoMSA(nn.Module):
         x = self.transformer.wte(tokens)
         x = norm(x)  # Norm after embedding (nanochat feature)
 
-        # RoPE coefficients
-        cos_sin = (self.rope_cos[:T], self.rope_sin[:T]) if not self.config.msa_doc_rope else None
+        # RoPE coefficients: [T, head_dim]
+        # Always use standard RoPE for now (MSA doc-wise RoPE comes later)
+        if T > self.rope_cos.shape[0]:
+            # Need to extend RoPE for longer sequences
+            self._extend_rope(T)
+
+        cos_sin = (self.rope_cos[:T], self.rope_sin[:T])
 
         # Transformer blocks
         for block in self.transformer.h:
