@@ -31,6 +31,42 @@ def norm(x):
     return F.rms_norm(x, (x.size(-1),))
 
 
+def compute_doc_positions(doc_ids: torch.Tensor) -> torch.Tensor:
+    """
+    Compute position IDs that reset at document boundaries.
+
+    Args:
+        doc_ids: [batch_size, seq_len] Document ID for each token
+
+    Returns:
+        positions: [batch_size, seq_len] Position within each document
+    """
+    batch_size, seq_len = doc_ids.shape
+    device = doc_ids.device
+
+    # Vectorized approach (faster than loops)
+    # Create a mask where document changes
+    doc_changes = torch.cat([
+        torch.ones(batch_size, 1, dtype=torch.bool, device=device),  # First position
+        doc_ids[:, 1:] != doc_ids[:, :-1]  # Changes
+    ], dim=1)
+
+    # Cumulative sum within each document
+    positions = torch.zeros_like(doc_ids)
+    for b in range(batch_size):
+        # Get change points for this batch
+        change_indices = torch.where(doc_changes[b])[0]
+
+        for i in range(len(change_indices)):
+            start = change_indices[i].item()
+            end = change_indices[i + 1].item() if i + 1 < len(change_indices) else seq_len
+
+            # Assign sequential positions within this document
+            positions[b, start:end] = torch.arange(end - start, device=device)
+
+    return positions
+
+
 class Linear(nn.Linear):
     """Linear layer that casts weights to match input dtype (from nanochat)."""
     def forward(self, x):
@@ -159,18 +195,32 @@ class MSACausalSelfAttention(nn.Module):
         v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
 
         # Apply RoPE
-        if cos_sin is not None:
-            # Standard RoPE (nanochat style)
+        if self.msa_enabled and self.doc_rope_enabled and doc_ids is not None:
+            # Document-wise RoPE (MSA innovation)
+            # Compute document-aware positions
+            position_ids = compute_doc_positions(doc_ids)  # [B, T]
+
+            # Get cos/sin from precomputed cache using positions
+            cos, sin = cos_sin
+            # Gather for each position: [B, T, D]
+            cos_gathered = cos[position_ids]  # [B, T, D]
+            sin_gathered = sin[position_ids]  # [B, T, D]
+
+            # Expand for heads: [B, T, 1, D] -> broadcast to [B, T, H, D]
+            cos_gathered = cos_gathered.unsqueeze(2)
+            sin_gathered = sin_gathered.unsqueeze(2)
+
+            q = apply_rotary_emb(q, cos_gathered, sin_gathered)
+            k = apply_rotary_emb(k, cos_gathered, sin_gathered)
+
+        elif cos_sin is not None:
+            # Standard RoPE (no document awareness)
             cos, sin = cos_sin
             # Expand cos/sin to match q/k shape [B, T, H, D]
             cos = cos.unsqueeze(0).unsqueeze(2)  # [1, T, 1, D]
             sin = sin.unsqueeze(0).unsqueeze(2)  # [1, T, 1, D]
             q = apply_rotary_emb(q, cos, sin)
             k = apply_rotary_emb(k, cos, sin)
-        elif self.msa_enabled and self.doc_rope_enabled and doc_ids is not None:
-            # Document-wise RoPE (MSA innovation) - TODO: fix dimensions
-            # For now, skip to get basic model working
-            pass
 
         # QK normalization (from nanochat)
         q, k = norm(q), norm(k)
@@ -178,12 +228,11 @@ class MSACausalSelfAttention(nn.Module):
         k = k * 1.2
 
         # Compute attention
-        # For now, always use standard attention (MSA sparse attention comes later)
-        # TODO: Enable sparse attention after standard attention is working
-        use_sparse = False  # self.msa_enabled and self.router is not None and T > self.router.k_sparse
+        # Use sparse attention if enabled and sequence is long enough
+        use_sparse = self.msa_enabled and self.router is not None and T > self.router.k_sparse
 
         if use_sparse:
-            # MSA sparse attention (disabled for now)
+            # MSA sparse attention
             y = self._sparse_attention(q, k, v)
         else:
             # Standard causal attention
@@ -230,26 +279,35 @@ class MSACausalSelfAttention(nn.Module):
         """MSA sparse attention with Top-K routing."""
         B, T, H, D = q.shape
 
+        # Transpose for router: [B, T, H, D] -> [B, H, T, D]
+        q_t = q.transpose(1, 2)
+        k_t = k.transpose(1, 2)
+        v_t = v.transpose(1, 2)
+
         # Get Top-K indices from router
-        _, top_k_indices = self.router(q, k)
+        # Router expects [B, H, T, D]
+        _, top_k_indices = self.router(q_t, k_t)  # [B, H, T, K]
 
         # Gather sparse K and V
-        k_sparse = self._gather_topk(k, top_k_indices)
-        v_sparse = self._gather_topk(v, top_k_indices)
+        k_sparse = self._gather_topk(k_t, top_k_indices)  # [B, H, T, K, D]
+        v_sparse = self._gather_topk(v_t, top_k_indices)  # [B, H, T, K, D]
 
         # Sparse attention scores
         scale = 1.0 / (D ** 0.5)
         scores = torch.matmul(
-            q.unsqueeze(3),  # [B, T, H, 1, D]
-            k_sparse.transpose(-2, -1)  # [B, T, H, D, K]
-        ).squeeze(3) * scale  # [B, T, H, K]
+            q_t.unsqueeze(3),  # [B, H, T, 1, D]
+            k_sparse.transpose(-2, -1)  # [B, H, T, D, K]
+        ).squeeze(3) * scale  # [B, H, T, K]
 
         # Softmax and apply to values
         attn = F.softmax(scores, dim=-1)
         y = torch.matmul(
-            attn.unsqueeze(3),  # [B, T, H, 1, K]
-            v_sparse  # [B, T, H, K, D]
-        ).squeeze(3)  # [B, T, H, D]
+            attn.unsqueeze(3),  # [B, H, T, 1, K]
+            v_sparse  # [B, H, T, K, D]
+        ).squeeze(3)  # [B, H, T, D]
+
+        # Transpose back: [B, H, T, D] -> [B, T, H, D]
+        y = y.transpose(1, 2)
 
         return y
 
@@ -258,26 +316,23 @@ class MSACausalSelfAttention(nn.Module):
         Gather Top-K elements per query.
 
         Args:
-            x: [B, T, H, D]
+            x: [B, H, T, D] (after transpose in _sparse_attention)
             indices: [B, H, T, K]
 
         Returns:
-            x_sparse: [B, T, H, K, D]
+            x_sparse: [B, H, T, K, D]
         """
-        B, T, H, D = x.shape
+        B, H, T, D = x.shape
         K = indices.shape[-1]
 
-        # Expand indices to match x dimensions
-        # [B, H, T, K] → [B, T, H, K, D]
-        indices = indices.permute(0, 2, 1, 3)  # [B, T, H, K]
-        indices = indices.unsqueeze(-1).expand(-1, -1, -1, -1, D)
+        # Expand indices for gathering: [B, H, T, K, D]
+        indices_expanded = indices.unsqueeze(-1).expand(-1, -1, -1, -1, D)
 
-        # Expand x for gathering
-        # [B, T, H, D] → [B, T, H, T, D] (repeat along seq dimension)
-        x_expanded = x.unsqueeze(2).expand(-1, -1, T, -1, -1)
+        # Expand x for gathering: [B, H, T, T, D]
+        x_expanded = x.unsqueeze(3).expand(-1, -1, -1, T, -1)
 
-        # Gather
-        x_sparse = torch.gather(x_expanded, dim=3, index=indices)
+        # Gather along seq dimension
+        x_sparse = torch.gather(x_expanded, dim=3, index=indices_expanded)
 
         return x_sparse
 
