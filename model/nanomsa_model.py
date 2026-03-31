@@ -1,0 +1,475 @@
+"""
+NanoMSA: nanochat + MSA (Memory Sparse Attention)
+
+Integrates MSA innovations into nanochat architecture:
+1. Document-wise RoPE (position resets at document boundaries)
+2. Sparse token routing (Top-K attention selection)
+3. Hybrid memory strategy (GPU cache + sparse retrieval)
+
+Based on:
+- nanochat: https://github.com/karpathy/nanochat
+- MSA paper: arxiv:2603.23516
+"""
+
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# Import our MSA components
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from model.msa_attention import DocumentWiseRoPE, SparseTokenRouter
+
+
+def norm(x):
+    """RMSNorm (same as nanochat)."""
+    return F.rms_norm(x, (x.size(-1),))
+
+
+class Linear(nn.Linear):
+    """Linear layer that casts weights to match input dtype (from nanochat)."""
+    def forward(self, x):
+        return F.linear(x, self.weight.to(dtype=x.dtype))
+
+
+@dataclass
+class NanoMSAConfig:
+    """Configuration for NanoMSA model (extends nanochat config)."""
+    # Base architecture (from nanochat)
+    sequence_len: int = 8192
+    vocab_size: int = 65536
+    n_layer: int = 20
+    n_head: int = 10
+    n_kv_head: int = 10  # GQA: same as n_head for now
+    n_embd: int = 1280
+
+    # MSA-specific
+    msa_enabled: bool = True
+    msa_k_sparse: int = 256  # Top-K tokens for sparse attention
+    msa_doc_rope: bool = True  # Document-wise RoPE
+
+    # Training
+    dropout: float = 0.0  # Dropout disabled during training
+    weight_decay: float = 0.1
+
+
+def apply_rotary_emb(x, cos, sin):
+    """
+    Apply rotary embeddings (from nanochat).
+
+    Args:
+        x: [batch, seq_len, n_heads, head_dim]
+        cos, sin: RoPE coefficients
+
+    Returns:
+        Rotated x
+    """
+    assert x.ndim == 4
+    d = x.shape[3] // 2
+    x1, x2 = x[..., :d], x[..., d:]
+    y1 = x1 * cos + x2 * sin
+    y2 = x1 * (-sin) + x2 * cos
+    return torch.cat([y1, y2], 3)
+
+
+class MSACausalSelfAttention(nn.Module):
+    """
+    MSA-enhanced Causal Self-Attention.
+
+    Combines nanochat's efficient attention with MSA innovations:
+    - Document-wise RoPE (position resets at doc boundaries)
+    - Sparse token routing (Top-K selection)
+    - QK normalization (from nanochat)
+    """
+
+    def __init__(self, config: NanoMSAConfig, layer_idx: int):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.n_head = config.n_head
+        self.n_kv_head = config.n_kv_head
+        self.n_embd = config.n_embd
+        self.head_dim = self.n_embd // self.n_head
+
+        # Debug: print values
+        if not (self.n_embd % self.n_head == 0):
+            raise ValueError(f"n_embd ({self.n_embd}) must be divisible by n_head ({self.n_head})")
+        if not (self.n_kv_head <= self.n_head):
+            raise ValueError(f"n_kv_head ({self.n_kv_head}) must be <= n_head ({self.n_head})")
+
+        # Q, K, V projections (from nanochat)
+        self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
+        self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
+
+        # MSA components
+        self.msa_enabled = config.msa_enabled
+        self.doc_rope_enabled = config.msa_doc_rope
+
+        if self.msa_enabled:
+            # Document-wise RoPE
+            self.rope = DocumentWiseRoPE(
+                dim=self.head_dim,
+                max_position_embeddings=config.sequence_len
+            )
+
+            # Sparse token router
+            self.router = SparseTokenRouter(
+                d_model=config.n_embd,
+                k_sparse=config.msa_k_sparse
+            )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        doc_ids: Optional[torch.Tensor] = None,
+        cos_sin: Optional[Tuple] = None
+    ) -> torch.Tensor:
+        """
+        Forward pass with MSA.
+
+        Args:
+            x: Input [batch, seq_len, n_embd]
+            doc_ids: Document IDs [batch, seq_len] (for document-wise RoPE)
+            cos_sin: RoPE coefficients (fallback if not using doc-wise RoPE)
+
+        Returns:
+            Output [batch, seq_len, n_embd]
+        """
+        B, T, C = x.size()
+
+        # Project to Q, K, V
+        # Shape: (B, T, n_head, head_dim) - FA3's native layout
+        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
+        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
+        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
+
+        # Apply RoPE
+        if self.msa_enabled and self.doc_rope_enabled and doc_ids is not None:
+            # Document-wise RoPE (MSA innovation)
+            q, k = self.rope(q, k, doc_ids)
+        elif cos_sin is not None:
+            # Standard RoPE (nanochat fallback)
+            cos, sin = cos_sin
+            q = apply_rotary_emb(q, cos, sin)
+            k = apply_rotary_emb(k, cos, sin)
+
+        # QK normalization (from nanochat)
+        q, k = norm(q), norm(k)
+        q = q * 1.2  # Sharper attention
+        k = k * 1.2
+
+        # Compute attention
+        if self.msa_enabled and self.router is not None and T > self.router.k_sparse:
+            # MSA sparse attention
+            y = self._sparse_attention(q, k, v)
+        else:
+            # Standard causal attention
+            y = self._standard_attention(q, k, v)
+
+        # Re-assemble heads and project
+        y = y.contiguous().view(B, T, -1)
+        y = self.c_proj(y)
+        return y
+
+    def _standard_attention(self, q, k, v):
+        """Standard scaled dot-product attention with causal mask."""
+        B, T, H, D = q.shape
+        scale = 1.0 / (D ** 0.5)
+
+        # Attention scores
+        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+
+        # Causal mask
+        causal_mask = torch.triu(
+            torch.ones(T, T, device=q.device, dtype=torch.bool),
+            diagonal=1
+        )
+        scores = scores.masked_fill(causal_mask, float('-inf'))
+
+        # Softmax and apply to values
+        attn = F.softmax(scores, dim=-1)
+        y = torch.matmul(attn, v)
+
+        return y
+
+    def _sparse_attention(self, q, k, v):
+        """MSA sparse attention with Top-K routing."""
+        B, T, H, D = q.shape
+
+        # Get Top-K indices from router
+        _, top_k_indices = self.router(q, k)
+
+        # Gather sparse K and V
+        k_sparse = self._gather_topk(k, top_k_indices)
+        v_sparse = self._gather_topk(v, top_k_indices)
+
+        # Sparse attention scores
+        scale = 1.0 / (D ** 0.5)
+        scores = torch.matmul(
+            q.unsqueeze(3),  # [B, T, H, 1, D]
+            k_sparse.transpose(-2, -1)  # [B, T, H, D, K]
+        ).squeeze(3) * scale  # [B, T, H, K]
+
+        # Softmax and apply to values
+        attn = F.softmax(scores, dim=-1)
+        y = torch.matmul(
+            attn.unsqueeze(3),  # [B, T, H, 1, K]
+            v_sparse  # [B, T, H, K, D]
+        ).squeeze(3)  # [B, T, H, D]
+
+        return y
+
+    def _gather_topk(self, x, indices):
+        """
+        Gather Top-K elements per query.
+
+        Args:
+            x: [B, T, H, D]
+            indices: [B, H, T, K]
+
+        Returns:
+            x_sparse: [B, T, H, K, D]
+        """
+        B, T, H, D = x.shape
+        K = indices.shape[-1]
+
+        # Expand indices to match x dimensions
+        # [B, H, T, K] → [B, T, H, K, D]
+        indices = indices.permute(0, 2, 1, 3)  # [B, T, H, K]
+        indices = indices.unsqueeze(-1).expand(-1, -1, -1, -1, D)
+
+        # Expand x for gathering
+        # [B, T, H, D] → [B, T, H, T, D] (repeat along seq dimension)
+        x_expanded = x.unsqueeze(2).expand(-1, -1, T, -1, -1)
+
+        # Gather
+        x_sparse = torch.gather(x_expanded, dim=3, index=indices)
+
+        return x_sparse
+
+
+class MLP(nn.Module):
+    """MLP with ReLU^2 activation (from nanochat)."""
+
+    def __init__(self, config: NanoMSAConfig):
+        super().__init__()
+        self.c_fc = Linear(config.n_embd, 4 * config.n_embd, bias=False)
+        self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False)
+
+    def forward(self, x):
+        x = self.c_fc(x)
+        x = F.relu(x).square()  # ReLU^2
+        x = self.c_proj(x)
+        return x
+
+
+class Block(nn.Module):
+    """Transformer block with MSA attention."""
+
+    def __init__(self, config: NanoMSAConfig, layer_idx: int):
+        super().__init__()
+        self.attn = MSACausalSelfAttention(config, layer_idx)
+        self.mlp = MLP(config)
+
+    def forward(self, x, doc_ids=None, cos_sin=None):
+        # Pre-norm architecture (from nanochat)
+        x = x + self.attn(norm(x), doc_ids=doc_ids, cos_sin=cos_sin)
+        x = x + self.mlp(norm(x))
+        return x
+
+
+class NanoMSA(nn.Module):
+    """
+    NanoMSA: nanochat architecture + MSA attention.
+
+    Features from nanochat:
+    - Efficient attention (Flash Attention compatible)
+    - RoPE (extended to document-wise)
+    - QK normalization
+    - ReLU^2 MLP
+    - Untied embeddings
+
+    Features from MSA:
+    - Document-wise RoPE
+    - Sparse token routing
+    - Long-context capability (8K-64K)
+    """
+
+    def __init__(self, config: NanoMSAConfig):
+        super().__init__()
+        self.config = config
+
+        # Token embeddings
+        self.transformer = nn.ModuleDict({
+            'wte': nn.Embedding(config.vocab_size, config.n_embd),
+            'h': nn.ModuleList([
+                Block(config, layer_idx)
+                for layer_idx in range(config.n_layer)
+            ]),
+        })
+
+        # LM head (untied from embeddings)
+        self.lm_head = Linear(config.n_embd, config.vocab_size, bias=False)
+
+        # RoPE coefficients (precomputed for efficiency)
+        self._init_rope()
+
+    def _init_rope(self):
+        """Initialize RoPE coefficients."""
+        seq_len = self.config.sequence_len
+        head_dim = self.config.n_embd // self.config.n_head
+
+        # Frequency computation
+        inv_freq = 1.0 / (10000 ** (torch.arange(0, head_dim, 2).float() / head_dim))
+        t = torch.arange(seq_len).float()
+        freqs = torch.outer(t, inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)
+
+        # Register as buffers
+        self.register_buffer('rope_cos', emb.cos(), persistent=False)
+        self.register_buffer('rope_sin', emb.sin(), persistent=False)
+
+    def forward(self, tokens: torch.Tensor, doc_ids: Optional[torch.Tensor] = None):
+        """
+        Forward pass.
+
+        Args:
+            tokens: [batch, seq_len] Token IDs
+            doc_ids: [batch, seq_len] Document IDs (optional, for document-wise RoPE)
+
+        Returns:
+            logits: [batch, seq_len, vocab_size]
+        """
+        B, T = tokens.size()
+
+        # Token embeddings
+        x = self.transformer.wte(tokens)
+        x = norm(x)  # Norm after embedding (nanochat feature)
+
+        # RoPE coefficients
+        cos_sin = (self.rope_cos[:T], self.rope_sin[:T]) if not self.config.msa_doc_rope else None
+
+        # Transformer blocks
+        for block in self.transformer.h:
+            x = block(x, doc_ids=doc_ids, cos_sin=cos_sin)
+
+        # Final norm and LM head
+        x = norm(x)
+        logits = self.lm_head(x)
+
+        return logits
+
+    def configure_optimizers(self, weight_decay, learning_rate, betas, device_type):
+        """
+        Configure optimizer (can use Muon from nanochat).
+        For now, returns standard AdamW.
+        """
+        # Separate parameters that should and shouldn't have weight decay
+        decay = set()
+        no_decay = set()
+
+        for pn, p in self.named_parameters():
+            if p.requires_grad:
+                if pn.endswith('.weight') and isinstance(self._get_module(pn[:-7]), (nn.Linear, Linear)):
+                    decay.add(pn)
+                else:
+                    no_decay.add(pn)
+
+        # Create optimizer groups
+        optim_groups = [
+            {'params': [self._get_param(pn) for pn in sorted(decay)], 'weight_decay': weight_decay},
+            {'params': [self._get_param(pn) for pn in sorted(no_decay)], 'weight_decay': 0.0},
+        ]
+
+        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=betas)
+        return optimizer
+
+    def _get_module(self, name):
+        """Get module by name."""
+        module = self
+        for part in name.split('.'):
+            module = getattr(module, part)
+        return module
+
+    def _get_param(self, name):
+        """Get parameter by name."""
+        param = self
+        for part in name.split('.'):
+            param = getattr(param, part)
+        return param
+
+
+def create_nanomsa_model(stage='stage2'):
+    """
+    Create NanoMSA model for different training stages.
+
+    Args:
+        stage: 'stage2' (8K-16K) or 'stage3' (32K-64K)
+
+    Returns:
+        NanoMSA model
+    """
+    if stage == 'stage2':
+        config = NanoMSAConfig(
+            sequence_len=16384,
+            n_layer=20,
+            n_embd=1280,
+            n_head=10,
+            msa_enabled=True,
+            msa_k_sparse=256,
+        )
+    elif stage == 'stage3':
+        config = NanoMSAConfig(
+            sequence_len=32768,
+            n_layer=20,
+            n_embd=1280,
+            n_head=10,
+            msa_enabled=True,
+            msa_k_sparse=512,  # More tokens for longer context
+        )
+    else:
+        raise ValueError(f"Unknown stage: {stage}")
+
+    model = NanoMSA(config)
+    return model
+
+
+if __name__ == '__main__':
+    # Test model creation
+    print("Testing NanoMSA model...")
+
+    config = NanoMSAConfig(
+        sequence_len=512,
+        vocab_size=1024,
+        n_layer=4,
+        n_embd=256,
+        n_head=4,
+        n_kv_head=4,  # Must match n_head for now
+        msa_enabled=True,
+        msa_k_sparse=64
+    )
+
+    model = NanoMSA(config)
+
+    # Test forward pass
+    batch_size = 2
+    seq_len = 128
+    tokens = torch.randint(0, 1024, (batch_size, seq_len))
+    doc_ids = torch.cat([
+        torch.zeros(batch_size, seq_len // 2, dtype=torch.long),
+        torch.ones(batch_size, seq_len // 2, dtype=torch.long)
+    ], dim=1)
+
+    print(f"Input: {tokens.shape}")
+    print(f"Doc IDs: {doc_ids.shape}")
+
+    logits = model(tokens, doc_ids=doc_ids)
+    print(f"Output: {logits.shape}")
+
+    print("\n✓ NanoMSA model test passed!")
