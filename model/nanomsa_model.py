@@ -328,8 +328,8 @@ class MSACausalSelfAttention(nn.Module):
         # Expand indices for gathering: [B, H, T, K, D]
         indices_expanded = indices.unsqueeze(-1).expand(-1, -1, -1, -1, D)
 
-        # Expand x for gathering: [B, H, T, T, D]
-        x_expanded = x.unsqueeze(3).expand(-1, -1, -1, T, -1)
+        # Expand x for gathering: [B, H, T, T, D], x_expanded[:, :, i, j] = x[:, :, j]
+        x_expanded = x.unsqueeze(2).expand(-1, -1, T, -1, -1)
 
         # Gather along seq dimension
         x_sparse = torch.gather(x_expanded, dim=3, index=indices_expanded)
