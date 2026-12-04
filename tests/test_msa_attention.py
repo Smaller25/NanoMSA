@@ -199,6 +199,22 @@ class TestMSACausalSelfAttention:
 
         assert output.shape == x.shape
 
+    def test_sparse_attention_is_causal(self, tiny_config):
+        """Test that changing a token does not change outputs at earlier positions."""
+        tiny_config.msa_k_sparse = 16
+
+        attn = MSACausalSelfAttention(tiny_config)
+
+        x = torch.randn(1, 64, tiny_config.n_embd)
+        x_changed = x.clone()
+        x_changed[0, 5] += 10.0
+
+        with torch.no_grad():
+            output = attn(x, use_sparse=True)
+            output_changed = attn(x_changed, use_sparse=True)
+
+        assert torch.allclose(output[:, :5], output_changed[:, :5])
+
     def test_forward_with_doc_ids(self, tiny_config):
         """Test forward pass with document boundaries."""
         attn = MSACausalSelfAttention(tiny_config)
