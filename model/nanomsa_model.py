@@ -299,6 +299,11 @@ class MSACausalSelfAttention(nn.Module):
             k_sparse.transpose(-2, -1)  # [B, H, T, D, K]
         ).squeeze(3) * scale  # [B, H, T, K]
 
+        # Causal mask: queries with fewer than K past tokens also get future
+        # (masked, -inf) positions back from Top-K, so drop them here
+        query_pos = torch.arange(T, device=q.device).view(1, 1, T, 1)
+        scores = scores.masked_fill(top_k_indices > query_pos, float('-inf'))
+
         # Softmax and apply to values
         attn = F.softmax(scores, dim=-1)
         y = torch.matmul(
